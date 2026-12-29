@@ -1,6 +1,7 @@
 /**
  * @import { OptionDiagnostic } from 'content-mapper-test-utils'
  * @import * as Sass from 'sass'
+ * @import { EmbeddedCompiler } from './embedded-compiler.js'
  */
 
 import { dirname, relative, resolve } from 'node:path'
@@ -8,13 +9,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { startMapper } from 'css-modules-content-mapper'
 
+import { createEmbeddedCompiler } from './embedded-compiler.js'
 import { indentedSyntax, scssSyntax } from './syntax.js'
 
 /**
  * @typedef LoadedSass
  * @property {typeof Sass} sass
  *   The Sass API.
- * @property {Pick<typeof Sass, 'compileString'>} compiler
+ * @property {Pick<typeof Sass, 'compileString'> | EmbeddedCompiler} compiler
  *   The compiler to use.
  * @property {() => void} [dispose]
  *   Stop the compiler, if it runs in a separate process.
@@ -25,7 +27,7 @@ import { indentedSyntax, scssSyntax } from './syntax.js'
  * `sass-embedded`, because it’s faster. Both packages implement the same API.
  *
  * @returns {Promise<LoadedSass | undefined>}
- *   The Sass API and the compiler to use, or undefined if neither package is installed.
+ *   The Sass API and the compiler to use, or undefined if neither package can be used.
  */
 async function loadSass() {
   try {
@@ -33,16 +35,15 @@ async function loadSass() {
     const embedded = /** @type {typeof Sass} */ (
       /** @type {unknown} */ (await import('sass-embedded'))
     )
-    // `sass-embedded` runs Sass in a separate process. Starting one for every compilation is
-    // slow, so keep a single compiler running.
-    const embeddedCompiler = embedded.initCompiler()
+    // Reuse one compiler process to compile files concurrently.
+    const embeddedCompiler = await createEmbeddedCompiler(embedded)
     return {
       sass: embedded,
       compiler: embeddedCompiler,
-      dispose: () => embeddedCompiler.dispose()
+      dispose: embeddedCompiler.dispose
     }
   } catch {
-    // `sass-embedded` isn’t installed, or its compiler isn’t available for this platform.
+    // `sass-embedded` isn’t installed or its compiler can’t be started.
   }
 
   try {
@@ -100,7 +101,7 @@ startMapper({
     return { diagnostics, options: { loadPaths: validLoadPaths } }
   },
 
-  preprocess({ configFileName, content, fileName, options }) {
+  async preprocess({ configFileName, content, fileName, options }) {
     if (!sass || !compiler) {
       return { diagnostics: [{ messageText: missingSassMessage, start: 0, length: 0, code: 4002 }] }
     }
@@ -111,7 +112,7 @@ startMapper({
     const indented = fileName.endsWith('.sass')
 
     try {
-      const result = compiler.compileString(content, {
+      const result = await compiler.compileString(content, {
         // Available in ESM from Sass 1.71.1.
         importers: [new sass.NodePackageImporter(projectDirectory)],
         loadPaths: [

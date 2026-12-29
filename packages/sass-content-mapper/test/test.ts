@@ -140,6 +140,38 @@ testFixturesDirectory({
   }
 })
 
+const startupFixture = new URL('../fixtures/nesting/', import.meta.url)
+const startupInput = fileURLToPath(new URL('input.scss', startupFixture))
+
+// Node.js can either emit an error or throw on startup.
+for (const [reason, spawnCall] of [
+  ['doesn’t exist', "spawn('nonexistent-sass')"],
+  ['can’t be spawned', "spawn(process.execPath, ['x'.repeat(2 ** 24)])"]
+] as const) {
+  const brokenEmbedded = `
+    import { spawn } from 'node:child_process'
+
+    export async function initAsyncCompiler() {
+      ${spawnCall}
+    }
+  `
+
+  test(
+    `falls back to sass if the sass-embedded compiler ${reason}`,
+    { timeout: 10_000 },
+    async () => {
+      using contentMapper = await createSassContentMapper({
+        'sass-embedded': `data:text/javascript,${encodeURIComponent(brokenEmbedded)}`
+      })
+      await using project = await contentMapper.openProject(startupFixture)
+
+      const transform = await project.transform(startupInput, '.a { color: red; }')
+      assert.match(transform.text, /readonly a: string/)
+      assert.equal(transform.diagnostics, undefined)
+    }
+  )
+}
+
 test('reports a diagnostic if neither sass-embedded nor sass is installed', async () => {
   const messageText = "Either 'sass-embedded' or 'sass' must be installed."
   const fixture = new URL('../fixtures/nesting/', import.meta.url)

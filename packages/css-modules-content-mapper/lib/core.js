@@ -134,7 +134,8 @@ const allowedLocalsConventions = /** @type {const} */ ([
  * @property {string} diagnosticSource
  *   The source identifier displayed for content mapper produced diagnostics.
  * @property {(params: PreprocessParams<Options>) => Promisable<PreprocessResult>} [preprocess]
- *   Compile the original content to CSS. If omitted, the content is treated as CSS.
+ *   Compile the original content to CSS. If omitted, the content is treated as CSS. This may be
+ *   called concurrently, but within a project, never more than once at a time for the same file.
  * @property {(options: Record<string, unknown>) =>
  *   Promisable<ValidateResult<Options>>} [validateOptions]
  *   Validate adapter-specific options from the `contentMappers` entry. TypeScript still opens the
@@ -157,6 +158,9 @@ const allowedLocalsConventions = /** @type {const} */ ([
  *   The options from the `contentMappers` entry.
  * @property {Map<string, string>} lastResults
  *   The last successfully transformed text per file name, used when compilation fails.
+ * @property {Map<string, Promise<void>>} transforms
+ *   A promise per file name that’s being transformed. It resolves when the most recently requested
+ *   transform of the file is done.
  */
 
 /**
@@ -891,7 +895,8 @@ export function startMapper(adapter) {
       localsConvention: isValidLocalsConvention ? localsConvention : undefined,
       // Without `validateOptions`, the adapter takes no options.
       options: validated ? validated.options : /** @type {Options} */ ({}),
-      lastResults: new Map()
+      lastResults: new Map(),
+      transforms: new Map()
     })
 
     return optionDiagnostics.length ? { optionDiagnostics } : {}
@@ -1169,15 +1174,14 @@ export function startMapper(adapter) {
   /**
    * Transform content into a CSS modules TypeScript export.
    *
+   * @param {Project<Options>} project
+   *   The project the file belongs to.
    * @param {TransformParams} params
    *   The transform request parameters as given by TypeScript.
    * @returns {Promise<TransformResult>}
    *   The transform response expected by TypeScript.
    */
-  async function transform({ content, fileName, projectHandle }) {
-    const project = projects.get(projectHandle)
-    assert.ok(project)
-
+  async function transformFile(project, { content, fileName }) {
     const ext = fileName.slice(fileName.lastIndexOf('.') + 1)
 
     if (!adapter.preprocess) {
@@ -1230,6 +1234,38 @@ export function startMapper(adapter) {
         generate(createCssSource(''), ext, fileName, project).text,
       mappings: [],
       diagnostics: result.diagnostics
+    }
+  }
+
+  /**
+   * Serialize transforms of the same file within a project so an older version can’t overwrite
+   * a newer successful result.
+   *
+   * @param {TransformParams} params
+   *   The transform request parameters as given by TypeScript.
+   * @returns {Promise<TransformResult>}
+   *   The transform response expected by TypeScript.
+   */
+  async function transform(params) {
+    const { fileName, projectHandle } = params
+    const project = projects.get(projectHandle)
+    assert.ok(project)
+
+    const previous = project.transforms.get(fileName)
+
+    /** @type {PromiseWithResolvers<void>} */
+    const { promise, resolve } = Promise.withResolvers()
+    project.transforms.set(fileName, promise)
+
+    try {
+      await previous
+      return await transformFile(project, params)
+    } finally {
+      resolve()
+      // Keep the promise if another transform of this file was requested in the meantime.
+      if (project.transforms.get(fileName) === promise) {
+        project.transforms.delete(fileName)
+      }
     }
   }
 
